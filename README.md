@@ -19,6 +19,7 @@
 
 - Downloads CIDR lists by country from GitHub  
 - (Optional) Adds manual IPs from a `manually_blocked_ips.conf` file  
+- Condenses the combined list before writing it: removes duplicates and entries already covered by a wider range, and merges adjacent ranges, while blocking exactly the same addresses  
 - Updates the `AdGuardHome.yaml` file by replacing the `disallowed_clients` list  
 - Creates a backup of the original config (`AdGuardHome.yaml.first-start.bak`) on first run  
 - Creates a backup before each update (`AdGuardHome.yaml.last-update.bak`)  
@@ -47,7 +48,7 @@
 
 ## File Structure
 
-- `blocklist_scheduler.py`: Script to backup, schedule, download CIDRs, merge manual IPs, update config, and restart AdGuard.
+- `blocklist_scheduler.py`: Script to backup, schedule, download CIDRs, merge manual IPs, condense the list, update config, and restart AdGuard.
 - `Dockerfile`: Builds the lightweight python3-slim image.
 - `docker-compose.yml`: Example compose file to run the container.
 - (optional) `manually_blocked_ips.conf`:  Add extra IPs to block manually.
@@ -99,11 +100,12 @@
 - Set `BLOCK_COUNTRIES` environment variable with the countries you want to block.
 - Adjust `BLOCKLIST_CRON` variables if you want a different update frequency.
 - Bind mount your adguard configuration folder (wich contains `AdGuardHome.yaml`) to `/adguard`
-- (optionnally) create and edit `manually_blocked_ips.conf` file in your adguard configuration folder to add other IPs you want to block. Only valid IP or CIDR entries will be processed, for exemple :
+- (optionnally) create and edit `manually_blocked_ips.conf` file in your adguard configuration folder to add other IPs you want to block. Only valid IP or CIDR entries (IPv4 or IPv6) will be processed, others are skipped with a warning in the logs, for exemple :
 
     ```bash
     192.168.1.100
     10.0.0.0/24
+    203.0.113.7 # Inline comments work too
     # Comments or empty lines are ignored
     ```
 3. **Start the container**
@@ -131,11 +133,12 @@
 - Set `BLOCK_COUNTRIES` with the countries you want to block.
 - Adjust `BLOCKLIST_CRON_*` variables if you want a different update frequency.
 - Bind mount your adguard configuration folder (wich contains `AdGuardHome.yaml`) to `/adguard` in `docker-compose.yml`.
-- (optionnally) create and edit `manually_blocked_ips.conf` file in your adguard configuration folder to add other IPs you want to block. Only valid IP or CIDR entries will be processed, for exemple :
+- (optionnally) create and edit `manually_blocked_ips.conf` file in your adguard configuration folder to add other IPs you want to block. Only valid IP or CIDR entries (IPv4 or IPv6) will be processed, others are skipped with a warning in the logs, for exemple :
 
     ```bash
     192.168.1.100
     10.0.0.0/24
+    203.0.113.7 # Inline comments work too
     # Comments or empty lines are ignored
     ```
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ipaddress
 import logging
 import os
 import re
@@ -107,20 +108,77 @@ def download_cidr_lists(countries):
     return combined_ips
 
 
+def is_ip_or_cidr(entry):
+    try:
+        if "/" in entry:
+            # AdGuard refuses a zone in a range (fe80::%eth0/64).
+            ipaddress.ip_network(entry, strict=False)
+            return "%" not in entry
+        ipaddress.ip_address(entry)
+        return True
+    except ValueError:
+        return False
+
+
 def read_manual_ips():
     if MANUAL_IPS_FILE.exists():
         logging.info(f"Reading manual IPs from {MANUAL_IPS_FILE}")
         valid_ips = []
         with MANUAL_IPS_FILE.open() as f:
             for line in f:
-                line = line.strip()
-                if line and (line.count(".") == 3 or "/" in line):
-                    valid_ips.append(line)
+                entry = line.split("#", 1)[0].strip()
+                if not entry:
+                    continue
+                if is_ip_or_cidr(entry):
+                    valid_ips.append(entry)
+                else:
+                    logging.warning(f"Ignoring invalid manual entry: {entry}")
         logging.info(f"Added {len(valid_ips)} manual IP entries")
         return valid_ips
     else:
         logging.info("Manual IPs file does not exist, skipping.")
         return []
+
+
+def condense_ips(entries):
+    """Return the shortest list that blocks exactly the same addresses.
+
+    Duplicates and entries covered by a wider range are dropped, and adjacent
+    ranges are merged only when the result covers nothing more.
+    """
+    ipv4_nets, ipv6_nets = [], []
+    ipv6_hosts, others = {}, {}
+    for entry in entries:
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            # strict=False: AdGuard reads 10.0.0.5/24 as 10.0.0.0/24.
+            # Scoped addresses (fe80::1%eth0) only match their own zone: keep them as is.
+            net = None if "%" in entry else ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            net = None
+
+        if net is None:
+            others[entry] = None
+        elif net.version == 4:
+            ipv4_nets.append(net)
+        elif "/" in entry:
+            ipv6_nets.append(net)
+        else:
+            # AdGuard ignores the client's zone for ranges but not for single
+            # addresses, so a bare IPv6 address is not equivalent to its /128.
+            ipv6_hosts[net.network_address] = None
+
+    ipv4_nets = ipaddress.collapse_addresses(ipv4_nets)
+    ipv6_nets = list(ipaddress.collapse_addresses(ipv6_nets))
+
+    condensed = [str(n.network_address) if n.prefixlen == 32 else str(n) for n in ipv4_nets]
+    condensed += [str(n) for n in ipv6_nets]
+    condensed += [str(h) for h in sorted(ipv6_hosts) if not any(h in n for n in ipv6_nets)]
+    condensed += others
+    logging.info(f"Condensed blocklist from {len(entries)} to {len(condensed)} entries")
+    return condensed
 
 
 def update_yaml_with_ips(ips):
@@ -170,7 +228,7 @@ def update_blocklist():
 
     cidr_ips = download_cidr_lists(countries)
     manual_ips = read_manual_ips()
-    combined_ips = cidr_ips + manual_ips
+    combined_ips = condense_ips(cidr_ips + manual_ips)
 
     backup_last_update()
 

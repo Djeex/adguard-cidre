@@ -1,3 +1,6 @@
+import ipaddress
+import random
+
 import pytest
 import schedule as schedule_lib
 import yaml
@@ -98,6 +101,134 @@ def test_update_yaml_with_ips_missing_dns_key_raises(tmp_path, monkeypatch):
 
     with pytest.raises(KeyError):
         bs.update_yaml_with_ips(["1.2.3.4"])
+
+
+# --- read_manual_ips ---
+
+
+def test_read_manual_ips_missing_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(bs, "MANUAL_IPS_FILE", tmp_path / "missing.conf")
+
+    assert bs.read_manual_ips() == []
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("", []),
+        ("\n   \n", []),
+        ("1.2.3.4\n10.0.0.0/24\n", ["1.2.3.4", "10.0.0.0/24"]),
+        ("  1.2.3.4  \r\n5.6.7.8", ["1.2.3.4", "5.6.7.8"]),
+        ("10.0.0.5/24\n", ["10.0.0.5/24"]),
+        (
+            "2001:db8::1\n2001:db8::/32\nfe80::1%eth0\n",
+            ["2001:db8::1", "2001:db8::/32", "fe80::1%eth0"],
+        ),
+        # comments, even when they look like an entry
+        ("# see http://example.com/list\n#1.2.3.4\n  # a.b.c.d\n", []),
+        (
+            "1.2.3.4 # bad host, see http://example.com\n5.6.7.0/24#note\n",
+            ["1.2.3.4", "5.6.7.0/24"],
+        ),
+    ],
+)
+def test_read_manual_ips(tmp_path, monkeypatch, caplog, content, expected):
+    manual = tmp_path / "manual.conf"
+    manual.write_bytes(content.encode())
+    monkeypatch.setattr(bs, "MANUAL_IPS_FILE", manual)
+
+    assert bs.read_manual_ips() == expected
+    assert "Ignoring invalid" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["a.b.c.d", "1.2.3.256", "1.2.3.0/33", "http://example.com", "1.2.3", "host", "fe80::%eth0/64"],
+)
+def test_read_manual_ips_skips_invalid_entries_with_a_warning(tmp_path, monkeypatch, caplog, entry):
+    manual = tmp_path / "manual.conf"
+    manual.write_text(f"1.2.3.4\n{entry}\n5.6.7.8\n")
+    monkeypatch.setattr(bs, "MANUAL_IPS_FILE", manual)
+
+    assert bs.read_manual_ips() == ["1.2.3.4", "5.6.7.8"]
+    assert f"Ignoring invalid manual entry: {entry}" in caplog.text
+
+
+# --- condense_ips ---
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        ([], []),
+        (["", "  "], []),
+        (["1.2.3.4"], ["1.2.3.4"]),
+        (["1.2.3.4", "1.2.3.4", " 1.2.3.4 "], ["1.2.3.4"]),
+        (["1.2.3.4", "1.2.3.4/32"], ["1.2.3.4"]),
+        (["1.2.3.0/24", "1.2.3.0/24"], ["1.2.3.0/24"]),
+        # covered by a wider range, whatever the order, boundaries included
+        (["1.2.3.0", "1.2.3.0/24", "1.2.3.255"], ["1.2.3.0/24"]),
+        (["1.2.3.0/24", "1.2.0.0/16", "1.2.4.0/25"], ["1.2.0.0/16"]),
+        # just outside the range
+        (["1.2.3.0/24", "1.2.4.0", "1.2.2.255"], ["1.2.2.255", "1.2.3.0/24", "1.2.4.0"]),
+        # adjacent ranges merge, including in cascade
+        (["1.2.2.0/24", "1.2.3.0/24"], ["1.2.2.0/23"]),
+        (["1.2.0.0/24", "1.2.1.0/24", "1.2.2.0/23"], ["1.2.0.0/22"]),
+        # adjacent but not aligned: merging would block more addresses
+        (["1.2.1.0/24", "1.2.2.0/24"], ["1.2.1.0/24", "1.2.2.0/24"]),
+        # host bits set
+        (["10.0.0.5/24", "10.0.0.0/24"], ["10.0.0.0/24"]),
+        (["0.0.0.0/0", "8.8.8.8"], ["0.0.0.0/0"]),
+        # IPv6
+        (["2001:db8::/33", "2001:db8:8000::/33", "2001:DB8::1"], ["2001:db8::/32"]),
+        (["2001:DB8::1", "2001:db8:0::1"], ["2001:db8::1"]),
+        (["fe80::1"], ["fe80::1"]),
+        (["fe80::1/128", "fe80::1"], ["fe80::1/128"]),
+        (["fe80::1%eth0", "fe80::1%eth0", "fe80::/64"], ["fe80::/64", "fe80::1%eth0"]),
+        # both families together
+        (["::/0", "1.2.3.4"], ["1.2.3.4", "::/0"]),
+        # not an IP: kept untouched, once
+        (["a.b.c.d", "1.2.3.4", "a.b.c.d"], ["1.2.3.4", "a.b.c.d"]),
+    ],
+)
+def test_condense_ips(entries, expected):
+    assert bs.condense_ips(entries) == expected
+
+
+def test_condense_ips_blocks_exactly_the_same_addresses():
+    def addresses(entries):
+        return {int(a) for e in entries for a in ipaddress.ip_network(e, strict=False)}
+
+    rng = random.Random(0)
+    for _ in range(200):
+        entries = [
+            f"10.0.{rng.randrange(4)}.{rng.randrange(256)}/{rng.randint(23, 32)}"
+            for _ in range(rng.randint(1, 60))
+        ]
+        condensed = bs.condense_ips(entries)
+
+        assert addresses(condensed) == addresses(entries)
+        assert len(condensed) <= len(set(entries))
+        assert bs.condense_ips(condensed) == condensed
+
+
+def test_update_blocklist_writes_condensed_list(tmp_path, monkeypatch):
+    adguard_yaml = tmp_path / "AdGuardHome.yaml"
+    adguard_yaml.write_text("dns:\n  disallowed_clients: []\n")
+    monkeypatch.setattr(bs, "ADGUARD_YAML", adguard_yaml)
+    monkeypatch.setattr(bs, "TMP_YAML", tmp_path / "AdGuardHome.yaml.tmp")
+    monkeypatch.setattr(bs, "LAST_UPDATE_BACKUP", tmp_path / "last.bak")
+    monkeypatch.setattr(bs, "get_selected_countries", lambda: ["fr"])
+    monkeypatch.setattr(bs, "download_cidr_lists", lambda c: ["1.2.2.0/24", "1.2.3.0/24"])
+    monkeypatch.setattr(bs, "read_manual_ips", lambda: ["1.2.3.4", "9.9.9.9"])
+    restarts = []
+    monkeypatch.setattr(bs, "restart_adguard_container", lambda: restarts.append(1))
+
+    bs.update_blocklist()
+
+    data = yaml.safe_load(adguard_yaml.read_text())
+    assert data["dns"]["disallowed_clients"] == ["1.2.2.0/23", "9.9.9.9"]
+    assert restarts == [1]
 
 
 # --- fetch_all_country_codes / download_cidr_lists / restart_adguard_container (requests) ---
